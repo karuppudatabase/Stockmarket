@@ -1,0 +1,44 @@
+:root {
+  --bg: #f8fafc;
+  --card: #ffffff;
+  --text: #0f172a;
+  --muted: #64748b;
+  --border: #e2e8f0;
+  --primary: #2563eb;
+  --green: #16a34a;
+  --red: #dc2626;
+}
+* { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+body { margin: 0; background: var(--bg); color: var(--text); padding: 14px; }
+.container { max-width: 960px; margin: 0 auto; background: var(--card); border-radius: 14px; padding: 16px; box-shadow: 0 2px 10px rgba(0,0,0,0.05); }
+h1 { font-size: 20px; margin: 0 0 4px; }
+.sub { font-size: 13px; color: var(--muted); margin-bottom: 14px; }
+.sub span { color: var(--green); font-weight: 600; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+input[type="text"], input[type="number"] {
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 13px; outline: none;
+}
+input[type="text"] { flex: 1; min-width: 150px; }
+input[type="number"] { width: 95px; }
+button {
+  padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; background: #fff;
+  font-size: 13px; font-weight: 600; cursor: pointer; transition: 0.15s;
+}
+button.active { background: #0f172a; color: #fff; border-color: #0f172a; }
+button.primary { background: var(--primary); color: #fff; border-color: var(--primary); }
+button.purple { background: #7c3aed; color: #fff; border-color: #7c3aed; }
+.range-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 12px; padding: 10px; background: #f1f5f9; border-radius: 10px; }
+.range-label { font-size: 12px; font-weight: 700; color: #334155; margin-right: 4px; }
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th { text-align: left; padding: 10px 8px; border-bottom: 2px solid var(--border); color: var(--muted); font-size: 11px; text-transform: uppercase; cursor: pointer; }
+td { padding: 10px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.sym { font-weight: 700; color: #0f172a; }
+.price { font-weight: 700; font-size: 14px; }
+.pos { color: var(--green); font-weight: 600; }
+.neg { color: var(--red); font-weight: 600; }
+.sub-val { display: block; font-size: 11px; color: var(--muted); font-weight: 400; }
+.footer-bar { margin-top: 14px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+#newsContent a { color: var(--primary); text-decoration: none; font-weight: 600; }
+#newsContent a:hover { text-decoration: underline; }
+.news-row { padding: 6px 0; border-bottom: 1px solid #e2e8f0; }
