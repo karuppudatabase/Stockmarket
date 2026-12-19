@@ -82,6 +82,19 @@ def api_check_alerts():
 @app.route("/api/check-news", methods=["GET"])
 def api_check_news():
     try:
+        force = request.args.get("force") == "1"
+        if not force and not _is_nse_alert_window():
+            return (
+                jsonify({
+                    "status": "skipped",
+                    "reason": (
+                        "Outside NSE live market hours (Mon-Fri 9:15 AM - 3:30"
+                        " PM IST)"
+                    ),
+                }),
+                200,
+            )
+
         symbol = request.args.get("symbol", "").strip().upper()
         mins = int(request.args.get("mins", 60))
         view_only = request.args.get("view") == "1"
@@ -94,14 +107,13 @@ def api_check_news():
         return jsonify({
             "status": "ok",
             "symbol": symbol or "NSE_MARKET",
-            "window_mins": mins,
-            "messages_sent": 0 if view_only else len(messages),
-            "new_updates_sent": len(updates),
+            "alerts_sent": 0 if view_only else len(messages),
             "updates": updates,
             "debug": debug,
         })
     except Exception as err:
         return jsonify({"status": "error", "details": str(err)}), 200
+
 
 
 if __name__ == "__main__":
