@@ -294,7 +294,7 @@ def _fetch_latest_company_event(sym):
                 raw_link = (item.findtext("link") or "").strip()
                 pub_str = (item.findtext("pubDate") or "").strip()
 
-                low_title = raw_title.lower()
+                                low_title = raw_title.lower()
                 if any(
                     junk in low_title
                     for junk in [
@@ -532,8 +532,6 @@ def _analyze_chart_10_points(
         + f"\n  📅 Latest Event: {event_str}"
     )
     return score, body
-
-
 def run_price_gain_scanner():
     start_time = time.time()
     now_ist = datetime.now(IST)
@@ -577,7 +575,7 @@ def run_price_gain_scanner():
         symbols = all_syms[current_idx:chunk_end]
         tickers = [f"{s}.NS" for s in symbols]
 
-                try:
+        try:
             df = yf.download(
                 tickers,
                 period="2d",
