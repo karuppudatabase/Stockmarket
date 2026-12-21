@@ -22,7 +22,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 MIN_PRICE = 100.0
 MAX_PRICE = 1000.0
 MIN_ALERT_PCT = 5.0
-MAX_ALERT_PCT = 7.0
+MAX_ALERT_PCT = 10.0
 
 # Core Technical Thresholds
 MAX_HIGH_DIST_PCT = 1.0
