@@ -1,3 +1,4 @@
+from datetime import datetime, time as dt_time, timedelta, timezone
 from flask import Flask, jsonify, render_template, request
 from export_pwa import generate_excel_response, get_manifest_response, make_png_response
 from logger_config import LOG_BUFFER, get_logger
@@ -7,6 +8,15 @@ from telegram_bot import run_price_gain_scanner, send_telegram_alert
 
 logger = get_logger(__name__)
 app = Flask(__name__)
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _is_nse_alert_window() -> bool:
+    now_ist = datetime.now(IST)
+    if now_ist.weekday() >= 5:  # Saturday or Sunday
+        return False
+    return dt_time(9, 15) <= now_ist.time() <= dt_time(15, 30)
 
 
 @app.route("/")
@@ -59,23 +69,39 @@ def api_test_tg():
 @app.route("/api/check-alerts", methods=["GET"])
 def api_check_alerts():
     try:
+        force = request.args.get("force") == "1"
+        if not force and not _is_nse_alert_window():
+            return jsonify({
+                "status": "skipped",
+                "reason": "Outside NSE live market hours (Mon-Fri 9:15 AM - 3:30 PM IST)",
+            }), 200
         return jsonify(run_price_gain_scanner())
     except Exception as err:
+        logger.error(f"Error in /api/check-alerts: {err}")
         return jsonify({"status": "error", "details": str(err)}), 200
 
 
 @app.route("/api/check-news", methods=["GET"])
 def api_check_news():
     try:
+        force = request.args.get("force") == "1"
+        if not force and not _is_nse_alert_window():
+            return jsonify({
+                "status": "skipped",
+                "reason": "Outside NSE live market hours (Mon-Fri 9:15 AM - 3:30 PM IST)",
+            }), 200
+
         symbol = request.args.get("symbol", "").strip().upper()
         mins = int(request.args.get("mins", 60))
         view_only = request.args.get("view") == "1"
+
         messages, updates, debug = build_news_and_filings_alert(
             symbol=symbol, max_age_mins=mins, mark_sent=not view_only
         )
         if not view_only:
             for msg in messages:
                 send_telegram_alert(msg)
+
         return jsonify({
             "status": "ok",
             "symbol": symbol or "NSE_MARKET",
@@ -86,6 +112,7 @@ def api_check_news():
             "debug": debug,
         })
     except Exception as err:
+        logger.error(f"Error in /api/check-news: {err}")
         return jsonify({"status": "error", "details": str(err)}), 200
 
 
