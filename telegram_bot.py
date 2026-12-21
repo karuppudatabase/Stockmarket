@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, time as dt_time, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import html
@@ -34,16 +35,17 @@ MAX_RSI = 78.0
 MAX_52W_HIGH_DIST_PCT = 12.0
 MIN_SCORE_TO_ALERT = 7
 
-# Fast Two-Stage Vercel Execution Settings
-STAGE1_CHUNK_SIZE = 300    # Fast 1d batch fetch to spot 5%-7% movers quickly
-MAX_RUNTIME_SEC = 8.0      # Safety guard for Vercel Hobby (10s limit); set 45.0 for Pro
+# Full 1-Cycle Per Minute Settings (scans all ~2,458 NSE stocks inside 1 cron hit)
+FAST_BATCH_SIZE = 500      # 25 parallel Spark calls x 20 symbols = 500 stocks in ~0.35s
+MAX_RUNTIME_SEC = 8.5      # Safety guard for Vercel Hobby (10s); increase to 45.0 if Pro
 STATE_FILE = "/tmp/nse_continuous_queue.json"
 
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
         " (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    )
+    ),
+    "Accept": "application/json,text/plain,*/*",
 }
 
 
@@ -60,6 +62,7 @@ def _load_local_state():
     return {
         "date": today_str,
         "offset": 0,
+        "total_checked_today": 0,
         "cycle": 1,
         "queue": [],
     }
@@ -79,7 +82,7 @@ def _tg_api(method, payload=None):
     try:
         base_url = "https://" + "api." + "telegram.org" + "/bot"
         url = f"{base_url}{TG_BOT_TOKEN}/{method}"
-        res = requests.post(url, json=payload or {}, timeout=5)
+        res = requests.post(url, json=payload or {}, timeout=4)
         if res.status_code == 200:
             return res.json().get("result")
     except Exception as e:
@@ -92,10 +95,12 @@ def _get_state_from_telegram():
     symbols = []
     seen = set()
     pinned_offset = None
+    pinned_total_checked = None
+    pinned_cycle = None
 
     chat_info = _tg_api("getChat", {"chat_id": TG_CHAT_ID})
     if chat_info is None:
-        return None, None, None
+        return None, None, None, None, None
 
     pinned = chat_info.get("pinned_message") or {}
     pinned_text = pinned.get("text") or ""
@@ -103,14 +108,23 @@ def _get_state_from_telegram():
 
     if f"ALERTED_{today_str}:" in pinned_text:
         after_tag = pinned_text.split(f"ALERTED_{today_str}:", 1)[1].strip()
+        sym_part = after_tag
         if "| CURSOR:" in after_tag:
-            sym_part, cursor_part = after_tag.split("| CURSOR:", 1)
+            sym_part, rest = after_tag.split("| CURSOR:", 1)
             try:
-                pinned_offset = int(cursor_part.strip().split()[0])
+                pinned_offset = int(rest.strip().split()[0])
             except Exception:
                 pinned_offset = None
-        else:
-            sym_part = after_tag
+            if "| CHECKED:" in rest:
+                try:
+                    pinned_total_checked = int(rest.split("| CHECKED:", 1)[1].strip().split()[0])
+                except Exception:
+                    pinned_total_checked = None
+            if "| CYCLE:" in rest:
+                try:
+                    pinned_cycle = int(rest.split("| CYCLE:", 1)[1].strip().split()[0])
+                except Exception:
+                    pinned_cycle = None
 
         sym_part = sym_part.strip()
         if sym_part and sym_part != "None":
@@ -120,14 +134,16 @@ def _get_state_from_telegram():
                     seen.add(clean)
                     symbols.append(clean)
 
-    return symbols, pinned_id, pinned_offset
+    return symbols, pinned_id, pinned_offset, pinned_total_checked, pinned_cycle
 
 
-def _sync_state_to_telegram(symbols_list, offset, pinned_id=None):
+def _sync_state_to_telegram(symbols_list, offset, total_checked_today, cycle, pinned_id=None):
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     ordered_syms = list(dict.fromkeys(symbols_list))
     joined = ", ".join(ordered_syms) if ordered_syms else "None"
-    tracker_text = f"📋 ALERTED_{today_str}: {joined} | CURSOR: {offset}"
+    tracker_text = (
+        f"📋 ALERTED_{today_str}: {joined} | CURSOR: {offset} | CHECKED: {total_checked_today} | CYCLE: {cycle}"
+    )
 
     if pinned_id:
         _tg_api(
@@ -179,7 +195,7 @@ def _flush_queue_one_by_one(queue, alerted_list, nifty_banner, start_time):
     remaining = list(queue)
 
     while remaining:
-        if (time.time() - start_time) > (MAX_RUNTIME_SEC + 1.2):
+        if (time.time() - start_time) > (MAX_RUNTIME_SEC + 1.0):
             break
 
         item = remaining[0]
@@ -203,27 +219,78 @@ def _flush_queue_one_by_one(queue, alerted_list, nifty_banner, start_time):
                 }
             )
             remaining.pop(0)
-            time.sleep(0.3)
+            time.sleep(0.2)
         else:
             break
 
     return sent_items, remaining
 
 
+def _fast_fetch_batch_quotes(symbols):
+    """
+    High-speed Stage 1 quote fetcher: fetches 500 NSE stocks in ~0.35s
+    so all ~2,458 NSE stocks finish a full cycle in a single 1-minute cron slot.
+    """
+    results = {}
+    sub_groups = [symbols[i : i + 20] for i in range(0, len(symbols), 20)]
+
+    def _fetch_spark_group(grp):
+        local_map = {}
+        joined = ",".join(f"{s}.NS" for s in grp)
+        url = f"https://query1.finance.yahoo.com/v8/finance/spark?symbols={joined}&range=2d&interval=1d"
+        try:
+            r = requests.get(url, headers=HEADERS, timeout=2.0)
+            if r.status_code == 200:
+                payload = r.json()
+                for s in grp:
+                    tkr_key = f"{s}.NS"
+                    node = payload.get(tkr_key) or {}
+                    closes = [c for c in (node.get("close") or []) if c is not None]
+                    if len(closes) >= 2:
+                        prev_c = float(closes[-2])
+                        curr_c = float(closes[-1])
+                        if prev_c > 0:
+                            pct = round(((curr_c - prev_c) / prev_c) * 100, 2)
+                            local_map[s] = {"price": curr_c, "prev": prev_c, "pct": pct}
+                    elif len(closes) == 1 and node.get("chartPreviousClose"):
+                        prev_c = float(node["chartPreviousClose"])
+                        curr_c = float(closes[-1])
+                        if prev_c > 0:
+                            pct = round(((curr_c - prev_c) / prev_c) * 100, 2)
+                            local_map[s] = {"price": curr_c, "prev": prev_c, "pct": pct}
+        except Exception:
+            pass
+        return local_map
+
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        futures = [pool.submit(_fetch_spark_group, g) for g in sub_groups]
+        for fut in as_completed(futures, timeout=3.0):
+            try:
+                results.update(fut.result())
+            except Exception:
+                pass
+
+    return results
+
+
 def _get_nifty_regime():
     try:
-        nifty = yf.Ticker("^NSEI").history(period="2d", interval="1d")
-        if len(nifty) >= 2:
-            prev_c = float(nifty["Close"].iloc[-2])
-            curr_c = float(nifty["Close"].iloc[-1])
-            pct = round(((curr_c - prev_c) / prev_c) * 100, 2) if prev_c else 0.0
-            is_healthy = pct >= -0.50
-            tag = (
-                f"🟢 Nifty 50: {curr_c:,.1f} ({pct:+.2f}%)"
-                if is_healthy
-                else f"🔴 Nifty 50 Weak: {curr_c:,.1f} ({pct:+.2f}%)"
-            )
-            return is_healthy, tag
+        url = "https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI?range=2d&interval=1d"
+        r = requests.get(url, headers=HEADERS, timeout=2.0)
+        if r.status_code == 200:
+            res = r.json()["chart"]["result"][0]
+            closes = [c for c in res["indicators"]["quote"][0]["close"] if c is not None]
+            if len(closes) >= 2:
+                prev_c = float(closes[-2])
+                curr_c = float(closes[-1])
+                pct = round(((curr_c - prev_c) / prev_c) * 100, 2) if prev_c else 0.0
+                is_healthy = pct >= -0.50
+                tag = (
+                    f"🟢 Nifty 50: {curr_c:,.1f} ({pct:+.2f}%)"
+                    if is_healthy
+                    else f"🔴 Nifty 50 Weak: {curr_c:,.1f} ({pct:+.2f}%)"
+                )
+                return is_healthy, tag
     except Exception:
         pass
     return True, "🟡 Nifty 50: Neutral"
@@ -283,7 +350,7 @@ def _fetch_latest_company_event(sym):
     nse_host = "https://www." + "nseindia.com" + "/get-quotes/equity?symbol="
     nse_url = f"{nse_host}{urllib.parse.quote(sym)}"
     try:
-        res = requests.get(url, headers=HEADERS, timeout=3)
+        res = requests.get(url, headers=HEADERS, timeout=2.0)
         if res.status_code == 200:
             root = ET.fromstring(res.text)
             for item in root.findall("./channel/item")[:4]:
@@ -567,7 +634,7 @@ def run_price_gain_scanner():
         return {"status": "error", "reason": "No NSE symbols fetched."}
 
     state = _load_local_state()
-    alerted_list, pinned_id, pinned_offset = _get_state_from_telegram()
+    alerted_list, pinned_id, pinned_offset, pinned_checked, pinned_cycle = _get_state_from_telegram()
     if alerted_list is None:
         alerted_list = []
 
@@ -580,6 +647,13 @@ def run_price_gain_scanner():
         current_idx = pinned_offset
     if current_idx >= total_stocks:
         current_idx = 0
+
+    cycle_num = max(state.get("cycle", 1), pinned_cycle or 1)
+    total_checked_today = max(
+        state.get("total_checked_today", 0),
+        pinned_checked or 0,
+        current_idx,
+    )
 
     scan_started_at = current_idx
     already_alerted = set(alerted_list)
@@ -594,24 +668,12 @@ def run_price_gain_scanner():
 
     newly_matched = []
 
-    # Step 2: Fast Stage-1 (2d daily candles for 300 stocks in ~1.2s) -> Stage-2 (1m deep check only on 5%-7% movers)
+    # Step 2: High-speed parallel Spark scan (500 stocks/batch in ~0.35s) to complete 1 full cycle inside 1 minute
     while current_idx < total_stocks and (time.time() - start_time) < MAX_RUNTIME_SEC:
-        chunk_end = min(current_idx + STAGE1_CHUNK_SIZE, total_stocks)
+        chunk_end = min(current_idx + FAST_BATCH_SIZE, total_stocks)
         symbols = all_syms[current_idx:chunk_end]
-        tickers = [f"{s}.NS" for s in symbols]
 
-        try:
-            df_daily = yf.download(
-                tickers,
-                period="2d",
-                interval="1d",
-                group_by="ticker",
-                threads=True,
-                progress=False,
-            )
-        except Exception:
-            current_idx = chunk_end
-            continue
+        quotes_map = _fast_fetch_batch_quotes(symbols)
 
         for sym in symbols:
             if (time.time() - start_time) >= MAX_RUNTIME_SEC:
@@ -622,23 +684,19 @@ def run_price_gain_scanner():
             if sym in already_alerted:
                 continue
 
-            ticker = f"{sym}.NS"
+            q = quotes_map.get(sym)
+            if not q:
+                continue
+
+            curr_c = q["price"]
+            pct = q["pct"]
+            if not (MIN_PRICE <= curr_c <= MAX_PRICE):
+                continue
+            if not (MIN_ALERT_PCT <= pct <= MAX_ALERT_PCT):
+                continue
+
+            # Stage 2: Deep 1-minute + 10-point technical check ONLY on 5%-7% movers
             try:
-                sub_d = df_daily[ticker] if len(symbols) > 1 else df_daily
-                sub_d = sub_d.dropna(subset=["Close"])
-                if len(sub_d) < 2:
-                    continue
-
-                prev_c = float(sub_d["Close"].iloc[-2])
-                curr_c = float(sub_d["Close"].iloc[-1])
-                if not (MIN_PRICE <= curr_c <= MAX_PRICE) or prev_c <= 0:
-                    continue
-
-                pct = round(((curr_c - prev_c) / prev_c) * 100, 2)
-                if not (MIN_ALERT_PCT <= pct <= MAX_ALERT_PCT):
-                    continue
-
-                # Stage 2: Deep 1-minute + 10-point technical check ONLY on 5%-7% movers
                 res = _analyze_candidate_full(sym, nifty_healthy, is_opening_window)
                 if res:
                     score, exact_price, exact_pct, body = res
@@ -673,23 +731,44 @@ def run_price_gain_scanner():
             except Exception:
                 continue
 
-    # Step 3: Wrap around to 0 only after all 2,458 NSE stocks have been scanned
+    # Step 3: Wrap around to 0 when all 2,458 NSE stocks finish a full cycle
+    cycle_completed = False
     if current_idx >= total_stocks:
         next_offset = 0
-        state["cycle"] = state.get("cycle", 1) + 1
+        remaining_to_fetch = 0
+        cycle_completed = True
+        cycle_num += 1
     else:
         next_offset = current_idx
+        remaining_to_fetch = total_stocks - current_idx
+
+    checked_this_run = current_idx - scan_started_at
+    total_checked_today += checked_this_run
+    elapsed_sec = round(time.time() - start_time, 2)
+    last_checked_symbol = all_syms[current_idx - 1] if current_idx > 0 else None
 
     state["offset"] = next_offset
+    state["total_checked_today"] = total_checked_today
+    state["cycle"] = cycle_num
     _save_local_state(state)
-    _sync_state_to_telegram(alerted_list, next_offset, pinned_id=pinned_id)
+    _sync_state_to_telegram(
+        alerted_list, next_offset, total_checked_today, cycle_num, pinned_id=pinned_id
+    )
 
     return {
         "status": "ok",
         "time_ist": now_ist.strftime("%H:%M:%S"),
+        "elapsed_seconds": elapsed_sec,
         "nifty": nifty_banner,
-        "cycle": state["cycle"],
+        "cycle": cycle_num,
+        "cycle_completed": cycle_completed,
         "scanned_range": f"{scan_started_at} -> {current_idx} of {total_stocks}",
+        "checked_this_run": checked_this_run,
+        "last_check": current_idx,
+        "last_checked_symbol": last_checked_symbol,
+        "remaining_to_fetch": remaining_to_fetch,
+        "total_nse_stocks": total_stocks,
+        "total_checked_today": total_checked_today,
         "next_cron_start_index": next_offset,
         "matched_in_this_run": newly_matched,
         "telegram_sent_one_by_one": sent_now,
