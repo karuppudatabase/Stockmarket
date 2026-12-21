@@ -30,10 +30,7 @@ BATCH_SIZE = 500
 _LAST_RUN_SLOT = None
 
 HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-        " (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    )
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 }
 
 
@@ -52,7 +49,6 @@ def _tg_api(method, payload=None):
 
 
 def _get_alerted_from_telegram():
-    """Reads today's already-hit stocks from the pinned Telegram message."""
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     symbols = []
     seen = set()
@@ -84,57 +80,25 @@ def _get_alerted_from_telegram():
 
 
 def _sync_alerted_to_telegram(symbols_list, pinned_id=None):
-    """Updates the single pinned Telegram message in-place so hit stocks never repeat."""
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     ordered_syms = list(dict.fromkeys(symbols_list))
     joined = ", ".join(ordered_syms) if ordered_syms else "None"
     tracker_text = f"📋 ALERTED_{today_str}: {joined}"
 
     if pinned_id:
-        _tg_api(
-            "editMessageText",
-            {
-                "chat_id": TG_CHAT_ID,
-                "message_id": pinned_id,
-                "text": tracker_text[:4096],
-            },
-        )
+        _tg_api("editMessageText", {"chat_id": TG_CHAT_ID, "message_id": pinned_id, "text": tracker_text[:4096]})
     else:
-        sent = _tg_api(
-            "sendMessage",
-            {
-                "chat_id": TG_CHAT_ID,
-                "text": tracker_text[:4096],
-                "disable_notification": True,
-            },
-        )
+        sent = _tg_api("sendMessage", {"chat_id": TG_CHAT_ID, "text": tracker_text[:4096], "disable_notification": True})
         if sent and sent.get("message_id"):
-            _tg_api(
-                "pinChatMessage",
-                {
-                    "chat_id": TG_CHAT_ID,
-                    "message_id": sent["message_id"],
-                    "disable_notification": True,
-                },
-            )
+            _tg_api("pinChatMessage", {"chat_id": TG_CHAT_ID, "message_id": sent["message_id"], "disable_notification": True})
 
 
 def send_telegram_alert(message):
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         logger.error("Telegram credentials missing")
         return False
-    res = _tg_api(
-        "sendMessage",
-        {
-            "chat_id": TG_CHAT_ID,
-            "text": message[:4096],
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-        },
-    )
+    res = _tg_api("sendMessage", {"chat_id": TG_CHAT_ID, "text": message[:4096], "parse_mode": "HTML", "disable_web_page_preview": True})
     return bool(res)
-
-
 def _get_nifty_regime():
     try:
         nifty = yf.Ticker("^NSEI").history(period="2d", interval="1d")
@@ -143,11 +107,7 @@ def _get_nifty_regime():
             curr_c = float(nifty["Close"].iloc[-1])
             pct = round(((curr_c - prev_c) / prev_c) * 100, 2) if prev_c else 0.0
             is_healthy = pct >= -0.50
-            tag = (
-                f"🟢 Nifty 50: {curr_c:,.1f} ({pct:+.2f}%)"
-                if is_healthy
-                else f"🔴 Nifty 50 Weak: {curr_c:,.1f} ({pct:+.2f}%)"
-            )
+            tag = f"🟢 Nifty 50: {curr_c:,.1f} ({pct:+.2f}%)" if is_healthy else f"🔴 Nifty 50 Weak: {curr_c:,.1f} ({pct:+.2f}%)"
             return is_healthy, tag
     except Exception:
         pass
@@ -161,48 +121,20 @@ def _get_nse_listing_summary(tkr, current_price):
         if not valid_hist.empty:
             first_row = valid_hist.iloc[0]
             list_date = valid_hist.index[0].strftime("%b %Y")
-            init_price = (
-                float(first_row["Open"])
-                if first_row["Open"] > 0
-                else float(first_row["Close"])
-            )
-            init_price = round(init_price, 2)
-
-            all_time_top = round(
-                max(float(valid_hist["High"].max()), float(current_price)), 2
-            )
-            rise_pct = (
-                round(((all_time_top - init_price) / init_price) * 100, 1)
-                if init_price > 0
-                else 0.0
-            )
-
+            init_price = round(float(first_row["Open"]) if first_row["Open"] > 0 else float(first_row["Close"]), 2)
+            all_time_top = round(max(float(valid_hist["High"].max()), float(current_price)), 2)
+            rise_pct = round(((all_time_top - init_price) / init_price) * 100, 1) if init_price > 0 else 0.0
             down_rs = round(all_time_top - current_price, 2)
-            down_pct = (
-                round((down_rs / all_time_top) * 100, 1)
-                if all_time_top > 0
-                else 0.0
-            )
-
-            if down_rs > 0:
-                down_str = f"📉 Down ₹{down_rs:,.2f} (-{down_pct}%) from Top"
-            else:
-                down_str = "🔥 At All-Time Top!"
-
-            return (
-                f"🏛️ NSE Listed ({list_date}): ₹{init_price:,.2f} | "
-                f"All-Time Top: ₹{all_time_top:,.2f} (+{rise_pct}%)\n"
-                f"  📍 Live: ₹{current_price:,.2f} | {down_str}"
-            )
+            down_pct = round((down_rs / all_time_top) * 100, 1) if all_time_top > 0 else 0.0
+            down_str = f"📉 Down ₹{down_rs:,.2f} (-{down_pct}%) from Top" if down_rs > 0 else "🔥 At All-Time Top!"
+            return f"🏛️ NSE Listed ({list_date}): ₹{init_price:,.2f} | All-Time Top: ₹{all_time_top:,.2f} (+{rise_pct}%)\n  📍 Live: ₹{current_price:,.2f} | {down_str}"
     except Exception:
         pass
     return f"🏛️ NSE Listed: N/A | 📍 Live: ₹{current_price:,.2f}"
 
 
 def _fetch_latest_company_event(sym):
-    query = urllib.parse.quote(
-        f'"{sym}" NSE share OR stock OR results OR order when:7d'
-    )
+    query = urllib.parse.quote(f'"{sym}" NSE share OR stock OR results OR order when:7d')
     rss_host = "https://news." + "google.com" + "/rss/search?q="
     url = f"{rss_host}{query}&hl=en-IN&gl=IN&ceid=IN:en"
     nse_host = "https://www." + "nseindia.com" + "/get-quotes/equity?symbol="
@@ -217,15 +149,7 @@ def _fetch_latest_company_event(sym):
                 pub_str = (item.findtext("pubDate") or "").strip()
 
                 low_title = raw_title.lower()
-                if any(
-                    junk in low_title
-                    for junk in [
-                        "interactive stock chart",
-                        "quote - yahoo",
-                        "stock price, news, quote",
-                        "stock splits history",
-                    ]
-                ):
+                if any(junk in low_title for junk in ["interactive stock chart", "quote - yahoo", "stock price, news, quote", "stock splits history"]):
                     continue
 
                 title = raw_title
@@ -236,9 +160,7 @@ def _fetch_latest_company_event(sym):
                 ts_ist = ""
                 if pub_str:
                     dt_utc = parsedate_to_datetime(pub_str)
-                    dt_ist = datetime.fromtimestamp(
-                        dt_utc.timestamp() + 19800, tz=timezone.utc
-                    )
+                    dt_ist = datetime.fromtimestamp(dt_utc.timestamp() + 19800, tz=timezone.utc)
                     ts_ist = dt_ist.strftime("%d-%b-%Y %I:%M %p IST")
 
                 if title:
@@ -246,10 +168,7 @@ def _fetch_latest_company_event(sym):
                     target_url = raw_link if raw_link.startswith("http") else nse_url
                     safe_link = html.escape(target_url, quote=True)
                     linked = f'<a href="{safe_link}">{safe_title}</a>'
-                    if ts_ist:
-                        formatted = f'{linked} [{ts_ist}] • <a href="{nse_url}">NSE Quote</a>'
-                    else:
-                        formatted = f'{linked} • <a href="{nse_url}">NSE Quote</a>'
+                    formatted = f'{linked} [{ts_ist}] • <a href="{nse_url}">NSE Quote</a>' if ts_ist else f'{linked} • <a href="{nse_url}">NSE Quote</a>'
                     return True, formatted
     except Exception:
         pass
@@ -267,9 +186,7 @@ def _calc_wilder_rsi(closes, period=14):
     return round(float((100 - (100 / (1 + rs))).iloc[-1]), 1)
 
 
-def _analyze_chart_10_points(
-    sym, sub, dates, price, day_high, day_low, nifty_healthy, is_opening_window
-):
+def _analyze_chart_10_points(sym, sub, dates, price, day_high, day_low, nifty_healthy, is_opening_window):
     score = 0
     checks = []
     latest_day = sub[sub.index.date == dates[-1]]
@@ -277,9 +194,7 @@ def _analyze_chart_10_points(
     # 1. Low-to-High Recovery Check (Bounced >= 1.5% off Day Low & upper half of range)
     diff_rs = round(price - day_high, 2)
     diff_pct = round(((price - day_high) / day_high) * 100, 2) if day_high else 0.0
-    bounce_from_low_pct = (
-        round(((price - day_low) / day_low) * 100, 2) if day_low > 0 else 0.0
-    )
+    bounce_from_low_pct = round(((price - day_low) / day_low) * 100, 2) if day_low > 0 else 0.0
 
     day_range = day_high - day_low
     pos_in_range = ((price - day_low) / day_range * 100) if day_range > 0 else 0.0
@@ -288,39 +203,14 @@ def _analyze_chart_10_points(
 
     if bounce_from_low_pct >= 1.5 and pos_in_range >= 45:
         score += 1
-        checks.append(
-            f"    ✅ Low-to-High Bounce (+{bounce_from_low_pct}% from Low | {int(pos_in_range)}% Range)"
-    # 1. Low-to-High Recovery Check (Bounced >= 1.5% off Day Low & upper half of range)
-    diff_rs = round(price - day_high, 2)
-    diff_pct = round(((price - day_high) / day_high) * 100, 2) if day_high else 0.0
-    bounce_from_low_pct = (
-        round(((price - day_low) / day_low) * 100, 2) if day_low > 0 else 0.0
-    )
-
-    day_range = day_high - day_low
-    pos_in_range = ((price - day_low) / day_range * 100) if day_range > 0 else 0.0
-    high_hint = "🟢 HIGH" if pos_in_range >= 75 else "🟢"
-    low_hint = "🔴 LOW" if pos_in_range <= 25 else "🔴"
-
-        if bounce_from_low_pct >= 1.5 and pos_in_range >= 45:
-        score += 1
-        checks.append(
-            f"    ✅ Low-to-High Bounce (+{bounce_from_low_pct}% from Low | {int(pos_in_range)}% Range)"
-        )
+        checks.append(f"    ✅ Low-to-High Bounce (+{bounce_from_low_pct}% from Low | {int(pos_in_range)}% Range)")
     else:
-        checks.append(
-            f"    ⚠️ Weak Bounce (+{bounce_from_low_pct}% from Low | {int(pos_in_range)}% Range)"
-        )
-        
+        checks.append(f"    ⚠️ Weak Bounce (+{bounce_from_low_pct}% from Low | {int(pos_in_range)}% Range)")
 
     # 2. Intraday VWAP Reclaim (-1.0% to +2.0% around VWAP)
     typical = (latest_day["High"] + latest_day["Low"] + latest_day["Close"]) / 3.0
     tot_vol = float(latest_day["Volume"].sum())
-    vwap = (
-        round(float((typical * latest_day["Volume"]).sum() / tot_vol), 2)
-        if tot_vol > 0
-        else price
-    )
+    vwap = round(float((typical * latest_day["Volume"]).sum() / tot_vol), 2) if tot_vol > 0 else price
     vwap_stretch = round(((price - vwap) / vwap) * 100, 2) if vwap > 0 else 0.0
 
     if -1.0 <= vwap_stretch <= MAX_VWAP_STRETCH:
@@ -335,12 +225,8 @@ def _analyze_chart_10_points(
 
     green_vol = float(green_candles["Volume"].sum())
     red_vol = float(red_candles["Volume"].sum())
-    buy_val_cr = round(
-        float((green_candles["Close"] * green_candles["Volume"]).sum()) / 1e7, 2
-    )
-    sell_val_cr = round(
-        float((red_candles["Close"] * red_candles["Volume"]).sum()) / 1e7, 2
-    )
+    buy_val_cr = round(float((green_candles["Close"] * green_candles["Volume"]).sum()) / 1e7, 2)
+    sell_val_cr = round(float((red_candles["Close"] * red_candles["Volume"]).sum()) / 1e7, 2)
     total_turnover_cr = round(buy_val_cr + sell_val_cr, 2)
 
     combined_vol = green_vol + red_vol
@@ -357,14 +243,10 @@ def _analyze_chart_10_points(
         score += 1
         checks.append(f"    ✅ Dip Buying Vol ({buy_pct}% Buy | ₹{buy_val_cr} Cr)")
     else:
-        checks.append(
-            f"    ⚠️ Vol/Liquidity ({buy_pct}% Buy | Total ₹{total_turnover_cr} Cr)"
-        )
+        checks.append(f"    ⚠️ Vol/Liquidity ({buy_pct}% Buy | Total ₹{total_turnover_cr} Cr)")
 
     # 4. Volume Spike on Reversal
-    prev_vols = [
-        float(sub[sub.index.date == d]["Volume"].sum()) for d in dates[:-1]
-    ]
+    prev_vols = [float(sub[sub.index.date == d]["Volume"].sum()) for d in dates[:-1]]
     avg_prev_vol = (sum(prev_vols) / len(prev_vols)) if prev_vols else 0
     rvol = round(tot_vol / avg_prev_vol, 1) if avg_prev_vol > 0 else 1.0
     req_rvol = 2.0 if is_opening_window else 1.3
@@ -381,11 +263,7 @@ def _analyze_chart_10_points(
 
     # 5. Long-Term Trend Support (Above 200 DMA)
     if closes is not None and len(closes) >= 50:
-        dma200 = (
-            float(closes.tail(200).mean())
-            if len(closes) >= 200
-            else float(closes.tail(50).mean())
-        )
+        dma200 = float(closes.tail(200).mean()) if len(closes) >= 200 else float(closes.tail(50).mean())
         if price > dma200:
             score += 1
             checks.append("    ✅ Holding Above 200 DMA Support")
@@ -394,7 +272,7 @@ def _analyze_chart_10_points(
     else:
         checks.append("    ⚠️ DMA Data Limited")
 
-    # 6. 14-Day Wilder RSI Oversold-to-Bounce Zone (25–55)
+    # 6. 14-Day Wilder RSI Oversold-to-Bounce Zone (25-55)
     if closes is not None and len(closes) >= 15:
         rsi = _calc_wilder_rsi(closes, 14)
         if 25.0 <= rsi <= 55.0:
@@ -418,9 +296,7 @@ def _analyze_chart_10_points(
         checks.append(f"    ⚠️ Small MCap (₹{mcap_cr:,.1f} Cr)")
 
     # 8. Recent Closing Momentum (Last 3 candles rising)
-    if len(latest_day) >= 3 and float(latest_day["Close"].iloc[-1]) > float(
-        latest_day["Close"].iloc[-3]
-    ):
+    if len(latest_day) >= 3 and float(latest_day["Close"].iloc[-1]) > float(latest_day["Close"].iloc[-3]):
         score += 1
         checks.append("    ✅ Rising Intraday Candles")
     else:
@@ -447,9 +323,7 @@ def _analyze_chart_10_points(
     listing_summary = _get_nse_listing_summary(tkr, price)
     verdict = f"🟢 LOW-TO-HIGH REVERSAL (Score: {score}/10)"
     prev_close = float(sub[sub.index.date == dates[-2]]["Close"].iloc[-1])
-    pct_today = (
-        round(((price - prev_close) / prev_close) * 100, 2) if prev_close else 0.0
-    )
+    pct_today = round(((price - prev_close) / prev_close) * 100, 2) if prev_close else 0.0
 
     sl_price = round(day_low * 0.995, 2)
     sl_risk_pct = round(((price - sl_price) / price) * 100, 2)
@@ -475,15 +349,10 @@ def run_price_gain_scanner():
     now_ist = datetime.now(IST)
     current_slot = now_ist.strftime("%Y-%m-%d %H:%M")
 
-    # Prevent duplicate execution within the same 1-minute slot
     if _LAST_RUN_SLOT == current_slot:
-        return {
-            "status": "skipped",
-            "reason": f"Already processed 1-minute slot {current_slot} IST.",
-        }
+        return {"status": "skipped", "reason": f"Already processed 1-minute slot {current_slot} IST."}
     _LAST_RUN_SLOT = current_slot
 
-    # 500 stocks per batch -> 5 batches total -> full NSE market scanned every 5 minutes
     all_syms = get_all_nse_symbols()
     total_batches = (len(all_syms) + BATCH_SIZE - 1) // BATCH_SIZE
     current_batch = now_ist.minute % total_batches
@@ -493,10 +362,7 @@ def run_price_gain_scanner():
 
     alerted_list, pinned_id = _get_alerted_from_telegram()
     if alerted_list is None:
-        return {
-            "status": "skipped",
-            "reason": "Telegram API unreachable; skipped to protect duplicate guard.",
-        }
+        return {"status": "skipped", "reason": "Telegram API unreachable; skipped to protect duplicate guard."}
 
     already_alerted = set(alerted_list)
     is_opening_window = dt_time(9, 15) <= now_ist.time() < dt_time(9, 30)
@@ -506,18 +372,10 @@ def run_price_gain_scanner():
     triggered = []
     alert_blocks = []
 
-    df = yf.download(
-        tickers,
-        period="2d",
-        interval="1m",
-        group_by="ticker",
-        threads=True,
-        progress=False,
-    )
+    df = yf.download(tickers, period="2d", interval="1m", group_by="ticker", threads=True, progress=False)
 
     scan_start = time.time()
     for sym in symbols:
-        # Stop safely at 7.5s so Vercel never hits its 10s serverless timeout
         if time.time() - scan_start > 7.5:
             break
 
@@ -553,20 +411,10 @@ def run_price_gain_scanner():
             if MIN_ALERT_PCT <= pct <= MAX_ALERT_PCT:
                 day_high = round(float(latest_day["High"].max()), 2)
                 day_low = round(float(latest_day["Low"].min()), 2)
-                res = _analyze_chart_10_points(
-                    sym,
-                    sub,
-                    dates,
-                    price,
-                    day_high,
-                    day_low,
-                    nifty_healthy,
-                    is_opening_window,
-                )
+                res = _analyze_chart_10_points(sym, sub, dates, price, day_high, day_low, nifty_healthy, is_opening_window)
                 if res:
                     score, block = res
                     fresh_list, fresh_pinned_id = _get_alerted_from_telegram()
-                    if fresh_list is not None:
                     if fresh_list is not None:
                         pinned_id = fresh_pinned_id or pinned_id
                         if sym in fresh_list:
@@ -581,9 +429,7 @@ def run_price_gain_scanner():
                     alerted_list.append(sym)
                     _sync_alerted_to_telegram(alerted_list, pinned_id=pinned_id)
 
-                    triggered.append(
-                        {"symbol": sym, "score": score, "pct": pct, "price": price}
-                    )
+                    triggered.append({"symbol": sym, "score": score, "pct": pct, "price": price})
                     alert_blocks.append((score, pct, block))
         except Exception:
             continue
@@ -592,11 +438,7 @@ def run_price_gain_scanner():
         alert_blocks.sort(key=lambda x: (x[0], x[1]), reverse=True)
         triggered.sort(key=lambda x: (x["score"], x["pct"]), reverse=True)
 
-        header = (
-            f"🎯 <b>Batch {current_batch + 1}/{total_batches} Live Alerts "
-            f"(+{len(alert_blocks)} New | Total Today: {len(alerted_list)})</b>\n"
-            f"{nifty_banner}\n\n"
-        )
+        header = f"🎯 <b>Batch {current_batch + 1}/{total_batches} Live Alerts (+{len(alert_blocks)} New | Total Today: {len(alerted_list)})</b>\n{nifty_banner}\n\n"
         current_msg = header
         for _, _, block in alert_blocks:
             if len(current_msg) + len(block) + 2 > 3000:
