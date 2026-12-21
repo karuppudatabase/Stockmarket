@@ -75,7 +75,6 @@ def _get_scanner_queue_from_telegram():
 
     pinned = chat_info.get("pinned_message") or {}
     pinned_text = pinned.get("text") or ""
-    # Reuse existing tracker pinned message even if it's from a previous day
     pinned_id = pinned.get("message_id") if "ALERTED_" in pinned_text else None
 
     if f"ALERTED_{today_str}:" in pinned_text:
@@ -270,7 +269,7 @@ def _analyze_chart_10_points(sym, sub, dates, price, day_high, day_low, nifty_he
 
     day_range = day_high - day_low
     pos_in_range = ((price - day_low) / day_range * 100) if day_range > 0 else 100.0
-        high_hint = "🟢 HIGH" if pos_in_range >= 75 else "🟢"
+    high_hint = "🟢 HIGH" if pos_in_range >= 75 else "🟢"
     low_hint = "🔴 LOW" if pos_in_range <= 25 else "🔴"
 
     # 2. MANDATORY: Intraday VWAP Support (Price >= VWAP)
@@ -526,6 +525,7 @@ def run_price_gain_scanner():
             price = round(float(closes.iloc[-1]), 2)
             if not (MIN_PRICE <= price <= MAX_PRICE):
                 continue
+
             pct = round(((price - prev) / prev) * 100, 2) if prev else 0.0
             if MIN_ALERT_PCT <= pct <= MAX_ALERT_PCT:
                 candidates.append((pct, sym))
@@ -533,7 +533,7 @@ def run_price_gain_scanner():
             continue
 
     candidates.sort(reverse=True)
-    matched_items = list()
+    matched_items = []
     scan_start = time.time()
 
     for pct, sym in candidates:
@@ -580,5 +580,3 @@ def run_price_gain_scanner():
         "remaining_in_queue": queue_list,
         "total_alerted_today": len(alerted_list),
     }
-
-
