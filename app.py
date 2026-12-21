@@ -1,10 +1,28 @@
+import base64
+import csv
+import io
+import os
+import time
+import requests
+import struct
+import zlib
+import tempfile
+import openpyxl
+import yfinance as yf
+import json
+import urllib.parse
+import xml.etree.ElementTree as ET
 from datetime import datetime, time as dt_time, timedelta, timezone
-from flask import Flask, jsonify, render_template, request
 from export_pwa import generate_excel_response, get_manifest_response, make_png_response
+from flask import Flask, jsonify, render_template, request
 from logger_config import LOG_BUFFER, get_logger
 from nse_alerts import build_news_and_filings_alert
 from stock_fetcher import fetch_batch_prices, get_all_nse_symbols
-from telegram_bot import run_price_gain_scanner, send_telegram_alert
+from telegram_bot import (
+    _get_scanner_queue_from_telegram,
+    run_price_gain_scanner,
+    send_telegram_alert,
+)
 
 logger = get_logger(__name__)
 app = Flask(__name__)
@@ -61,8 +79,29 @@ def manifest():
 
 @app.route("/api/test-tg", methods=["GET"])
 def api_test_tg():
-    reply = send_telegram_alert("✅ Test Alert: Python + Vercel + Telegram Bot connected!")
+    reply = send_telegram_alert(
+        "✅ Test Alert: Python + Vercel + Telegram Bot connected!"
+    )
     return jsonify({"status": "ok", "telegram_reply": reply})
+
+
+@app.route("/api/queue", methods=["GET"])
+def api_queue():
+    try:
+        alerted, queue, pinned_id = _get_scanner_queue_from_telegram()
+        if alerted is None:
+            return jsonify({"status": "error", "reason": "Telegram API unreachable"}), 200
+        return jsonify({
+            "status": "ok",
+            "date_ist": datetime.now(IST).strftime("%Y-%m-%d"),
+            "total_alerted_today": len(alerted),
+            "alerted_symbols": alerted,
+            "remaining_in_queue": len(queue),
+            "queue_symbols": queue,
+            "pinned_message_id": pinned_id,
+        })
+    except Exception as err:
+        return jsonify({"status": "error", "details": str(err)}), 200
 
 
 @app.route("/api/check-alerts", methods=["GET"])
@@ -113,7 +152,6 @@ def api_check_news():
         })
     except Exception as err:
         return jsonify({"status": "error", "details": str(err)}), 200
-
 
 
 if __name__ == "__main__":
