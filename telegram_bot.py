@@ -34,9 +34,9 @@ MAX_RSI = 78.0
 MAX_52W_HIGH_DIST_PCT = 12.0
 MIN_SCORE_TO_ALERT = 7
 
-# Continuous Vercel Execution Settings
-CHUNK_SIZE = 250           # Fetched per download sub-batch inside the 1-min window
-MAX_RUNTIME_SEC = 7.5      # Safety guard for Vercel Hobby (10s limit); set 45.0 for Pro
+# Fast Two-Stage Vercel Execution Settings
+STAGE1_CHUNK_SIZE = 300    # Fast 1d batch fetch to spot 5%-7% movers quickly
+MAX_RUNTIME_SEC = 8.0      # Safety guard for Vercel Hobby (10s limit); set 45.0 for Pro
 STATE_FILE = "/tmp/nse_continuous_queue.json"
 
 HEADERS = {
@@ -79,7 +79,7 @@ def _tg_api(method, payload=None):
     try:
         base_url = "https://" + "api." + "telegram.org" + "/bot"
         url = f"{base_url}{TG_BOT_TOKEN}/{method}"
-        res = requests.post(url, json=payload or {}, timeout=6)
+        res = requests.post(url, json=payload or {}, timeout=5)
         if res.status_code == 200:
             return res.json().get("result")
     except Exception as e:
@@ -179,7 +179,7 @@ def _flush_queue_one_by_one(queue, alerted_list, nifty_banner, start_time):
     remaining = list(queue)
 
     while remaining:
-        if (time.time() - start_time) > (MAX_RUNTIME_SEC + 1.5):
+        if (time.time() - start_time) > (MAX_RUNTIME_SEC + 1.2):
             break
 
         item = remaining[0]
@@ -203,7 +203,7 @@ def _flush_queue_one_by_one(queue, alerted_list, nifty_banner, start_time):
                 }
             )
             remaining.pop(0)
-            time.sleep(0.35)
+            time.sleep(0.3)
         else:
             break
 
@@ -283,7 +283,7 @@ def _fetch_latest_company_event(sym):
     nse_host = "https://www." + "nseindia.com" + "/get-quotes/equity?symbol="
     nse_url = f"{nse_host}{urllib.parse.quote(sym)}"
     try:
-        res = requests.get(url, headers=HEADERS, timeout=4)
+        res = requests.get(url, headers=HEADERS, timeout=3)
         if res.status_code == 200:
             root = ET.fromstring(res.text)
             for item in root.findall("./channel/item")[:4]:
@@ -342,12 +342,44 @@ def _calc_wilder_rsi(closes, period=14):
     return round(float((100 - (100 / (1 + rs))).iloc[-1]), 1)
 
 
-def _analyze_chart_10_points(
-    sym, sub, dates, price, day_high, day_low, nifty_healthy, is_opening_window
+def _analyze_candidate_full(
+    sym, nifty_healthy, is_opening_window
 ):
+    """Stage 2 deep check on a 5%-7% mover: fetches 1m intraday + 1y daily only for candidate stocks."""
+    tkr = yf.Ticker(f"{sym}.NS")
+    sub = tkr.history(period="2d", interval="1m")
+    if sub.empty or "Close" not in sub:
+        return None
+    sub = sub.dropna(subset=["Close"])
+    if sub.empty:
+        return None
+
+    if sub.index.tz is None:
+        sub.index = sub.index.tz_localize("UTC").tz_convert("Asia/Kolkata")
+    else:
+        sub.index = sub.index.tz_convert("Asia/Kolkata")
+
+    dates = sorted(list(set(sub.index.date)))
+    if len(dates) < 2:
+        return None
+
+    latest_day = sub[sub.index.date == dates[-1]]
+    prev_day = sub[sub.index.date == dates[-2]]
+
+    price = round(float(latest_day["Close"].iloc[-1]), 2)
+    if not (MIN_PRICE <= price <= MAX_PRICE):
+        return None
+
+    prev_close = float(prev_day["Close"].iloc[-1])
+    pct_today = round(((price - prev_close) / prev_close) * 100, 2) if prev_close else 0.0
+    if not (MIN_ALERT_PCT <= pct_today <= MAX_ALERT_PCT):
+        return None
+
+    day_high = round(float(latest_day["High"].max()), 2)
+    day_low = round(float(latest_day["Low"].min()), 2)
+
     score = 0
     checks = []
-    latest_day = sub[sub.index.date == dates[-1]]
 
     # 1. MANDATORY: Near Day High (within 1.0%)
     diff_rs = round(price - day_high, 2)
@@ -426,7 +458,6 @@ def _analyze_chart_10_points(
     else:
         checks.append(f"    ⚠️ Low/Opening Vol ({rvol}x Avg | Need {req_rvol}x)")
 
-    tkr = yf.Ticker(f"{sym}.NS")
     hist = tkr.history(period="1y", interval="1d")
     closes = hist["Close"].dropna() if not hist.empty else None
 
@@ -508,11 +539,6 @@ def _analyze_chart_10_points(
 
     listing_summary = _get_nse_listing_summary(tkr, price)
     verdict = f"🟢 STRONG EARLY BREAKOUT (Score: {score}/10)"
-    prev_close = float(sub[sub.index.date == dates[-2]]["Close"].iloc[-1])
-    pct_today = (
-        round(((price - prev_close) / prev_close) * 100, 2) if prev_close else 0.0
-    )
-
     sl_price = round(vwap * 0.995, 2)
     sl_risk_pct = round(((price - sl_price) / price) * 100, 2)
 
@@ -528,7 +554,7 @@ def _analyze_chart_10_points(
         + "\n".join(checks)
         + f"\n  📅 Latest Event: {event_str}"
     )
-    return score, body
+    return score, price, pct_today, body
 
 
 def run_price_gain_scanner():
@@ -568,17 +594,17 @@ def run_price_gain_scanner():
 
     newly_matched = []
 
-    # Step 2: Continuously scan NSE stocks from current_idx until timeout guard
+    # Step 2: Fast Stage-1 (2d daily candles for 300 stocks in ~1.2s) -> Stage-2 (1m deep check only on 5%-7% movers)
     while current_idx < total_stocks and (time.time() - start_time) < MAX_RUNTIME_SEC:
-        chunk_end = min(current_idx + CHUNK_SIZE, total_stocks)
+        chunk_end = min(current_idx + STAGE1_CHUNK_SIZE, total_stocks)
         symbols = all_syms[current_idx:chunk_end]
         tickers = [f"{s}.NS" for s in symbols]
 
         try:
-            df = yf.download(
+            df_daily = yf.download(
                 tickers,
                 period="2d",
-                interval="1m",
+                interval="1d",
                 group_by="ticker",
                 threads=True,
                 progress=False,
@@ -598,78 +624,56 @@ def run_price_gain_scanner():
 
             ticker = f"{sym}.NS"
             try:
-                sub = df[ticker] if len(symbols) > 1 else df
-                sub = sub.dropna(subset=["Close"])
-                if sub.empty:
+                sub_d = df_daily[ticker] if len(symbols) > 1 else df_daily
+                sub_d = sub_d.dropna(subset=["Close"])
+                if len(sub_d) < 2:
                     continue
 
-                if sub.index.tz is None:
-                    sub.index = sub.index.tz_localize("UTC").tz_convert("Asia/Kolkata")
-                else:
-                    sub.index = sub.index.tz_convert("Asia/Kolkata")
-
-                dates = sorted(list(set(sub.index.date)))
-                if len(dates) < 2:
+                prev_c = float(sub_d["Close"].iloc[-2])
+                curr_c = float(sub_d["Close"].iloc[-1])
+                if not (MIN_PRICE <= curr_c <= MAX_PRICE) or prev_c <= 0:
                     continue
 
-                latest_day = sub[sub.index.date == dates[-1]]
-                prev_day = sub[sub.index.date == dates[-2]]
-
-                price = round(float(latest_day["Close"].iloc[-1]), 2)
-                if not (MIN_PRICE <= price <= MAX_PRICE):
+                pct = round(((curr_c - prev_c) / prev_c) * 100, 2)
+                if not (MIN_ALERT_PCT <= pct <= MAX_ALERT_PCT):
                     continue
 
-                prev = float(prev_day["Close"].iloc[-1])
-                pct = round(((price - prev) / prev) * 100, 2) if prev else 0.0
+                # Stage 2: Deep 1-minute + 10-point technical check ONLY on 5%-7% movers
+                res = _analyze_candidate_full(sym, nifty_healthy, is_opening_window)
+                if res:
+                    score, exact_price, exact_pct, body = res
+                    already_alerted.add(sym)
+                    alerted_list.append(sym)
+                    alert_num = len(alerted_list)
 
-                # Check 5.0% to 7.0% gain condition
-                if MIN_ALERT_PCT <= pct <= MAX_ALERT_PCT:
-                    day_high = round(float(latest_day["High"].max()), 2)
-                    day_low = round(float(latest_day["Low"].min()), 2)
-                    res = _analyze_chart_10_points(
-                        sym,
-                        sub,
-                        dates,
-                        price,
-                        day_high,
-                        day_low,
-                        nifty_healthy,
-                        is_opening_window,
-                    )
-                    if res:
-                        score, body = res
-                        already_alerted.add(sym)
-                        alerted_list.append(sym)
-                        alert_num = len(alerted_list)
-
-                        match_entry = {
+                    match_entry = {
+                        "alert_num": alert_num,
+                        "symbol": sym,
+                        "price": exact_price,
+                        "pct": exact_pct,
+                        "score": score,
+                        "body": body,
+                    }
+                    state["queue"].append(match_entry)
+                    newly_matched.append(
+                        {
                             "alert_num": alert_num,
                             "symbol": sym,
-                            "price": price,
-                            "pct": pct,
+                            "price": exact_price,
+                            "pct": exact_pct,
                             "score": score,
-                            "body": body,
                         }
-                        state["queue"].append(match_entry)
-                        newly_matched.append(
-                            {
-                                "alert_num": alert_num,
-                                "symbol": sym,
-                                "price": price,
-                                "pct": pct,
-                                "score": score,
-                            }
-                        )
+                    )
 
-                        # Immediately send ONE BY ONE to Telegram
-                        just_sent, state["queue"] = _flush_queue_one_by_one(
-                            state["queue"], alerted_list, nifty_banner, start_time
-                        )
-                        sent_now.extend(just_sent)
+                    # Immediately send ONE BY ONE to Telegram
+                    just_sent, state["queue"] = _flush_queue_one_by_one(
+                        state["queue"], alerted_list, nifty_banner, start_time
+                    )
+                    sent_now.extend(just_sent)
             except Exception:
                 continue
 
-    # Step 3: Wrap around to 0 only after all NSE stocks have been scanned
+    # Step 3: Wrap around to 0 only after all 2,458 NSE stocks have been scanned
     if current_idx >= total_stocks:
         next_offset = 0
         state["cycle"] = state.get("cycle", 1) + 1
