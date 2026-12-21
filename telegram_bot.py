@@ -33,8 +33,6 @@ MAX_RSI = 72.0
 MAX_52W_HIGH_DIST_PCT = 12.0
 MIN_SCORE_TO_ALERT = 7
 
-_LAST_RUN_SLOT = None
-
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
@@ -458,18 +456,36 @@ def _build_single_stock_alert(sym, nifty_healthy, is_opening_window):
 
 
 def run_price_gain_scanner():
-    global _LAST_RUN_SLOT
-
     now_ist = datetime.now(IST)
-    current_slot = now_ist.strftime("%Y-%m-%d %H:%M")
+    all_syms = get_all_nse_symbols()
+    total_stocks = len(all_syms)
 
-    if _LAST_RUN_SLOT == current_slot:
-        return {"status": "skipped", "reason": f"Already processed 1-minute slot {current_slot} IST."}
-    _LAST_RUN_SLOT = current_slot
+    if total_stocks == 0:
+        return {
+            "status": "error",
+            "reason": "No NSE symbols fetched.",
+            "total_nse_stocks": 0,
+            "scanned_count": 0,
+            "in_price_range_count": 0,
+            "candidates_count": 0,
+            "matched_count": 0,
+            "queued_count": 0,
+            "alerted_today_count": 0,
+        }
 
     alerted_list, queue_list, pinned_id = _get_scanner_queue_from_telegram()
     if alerted_list is None:
-        return {"status": "skipped", "reason": "Telegram API unreachable; skipped to protect queue."}
+        return {
+            "status": "error",
+            "reason": "Telegram API unreachable; check TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID.",
+            "total_nse_stocks": total_stocks,
+            "scanned_count": 0,
+            "in_price_range_count": 0,
+            "candidates_count": 0,
+            "matched_count": 0,
+            "queued_count": 0,
+            "alerted_today_count": 0,
+        }
 
     is_opening_window = dt_time(9, 15) <= now_ist.time() < dt_time(9, 30)
     nifty_healthy, nifty_banner = _get_nifty_regime()
@@ -495,22 +511,28 @@ def run_price_gain_scanner():
                 "status": "ok",
                 "mode": "queue_pop",
                 "time_ist": now_ist.strftime("%H:%M:%S"),
+                "nifty": nifty_banner,
+                "total_nse_stocks": total_stocks,
+                "scanned_count": 1,
+                "in_price_range_count": 1,
+                "candidates_count": 1,
+                "matched_count": 1,
                 "alert_sent": item["symbol"],
+                "queued_count": len(queue_list),
                 "remaining_in_queue": queue_list,
-                "total_alerted_today": len(alerted_list),
+                "alerted_today_count": len(alerted_list),
             }
 
     # STEP 2: Scan ALL NSE stocks at once using fast 1d pre-filter
-    all_syms = get_all_nse_symbols()
-    if not all_syms:
-        return {"status": "error", "reason": "No NSE symbols fetched."}
-
     already_alerted = set(alerted_list)
     tickers = [f"{s}.NS" for s in all_syms]
 
     df_daily = yf.download(tickers, period="2d", interval="1d", group_by="ticker", threads=True, progress=False)
 
+    scanned_count = 0
+    in_price_range_count = 0
     candidates = []
+
     for sym in all_syms:
         if sym in already_alerted:
             continue
@@ -521,11 +543,13 @@ def run_price_gain_scanner():
             if len(closes) < 2:
                 continue
 
+            scanned_count += 1
             prev = float(closes.iloc[-2])
             price = round(float(closes.iloc[-1]), 2)
             if not (MIN_PRICE <= price <= MAX_PRICE):
                 continue
 
+            in_price_range_count += 1
             pct = round(((price - prev) / prev) * 100, 2) if prev else 0.0
             if MIN_ALERT_PCT <= pct <= MAX_ALERT_PCT:
                 candidates.append((pct, sym))
@@ -563,11 +587,16 @@ def run_price_gain_scanner():
             "status": "ok",
             "mode": "full_nse_scan_and_queue",
             "time_ist": now_ist.strftime("%H:%M:%S"),
-            "scanned_total": len(all_syms),
-            "candidates_checked": len(candidates),
+            "nifty": nifty_banner,
+            "total_nse_stocks": total_stocks,
+            "scanned_count": scanned_count,
+            "in_price_range_count": in_price_range_count,
+            "candidates_count": len(candidates),
+            "matched_count": len(matched_items) + 1,
             "alert_sent": first_hit["symbol"],
+            "queued_count": len(queue_list),
             "queued_for_next_hits": remaining_syms,
-            "total_alerted_today": len(alerted_list),
+            "alerted_today_count": len(alerted_list),
         }
 
     return {
@@ -575,8 +604,12 @@ def run_price_gain_scanner():
         "mode": "full_nse_scan_empty",
         "time_ist": now_ist.strftime("%H:%M:%S"),
         "nifty": nifty_banner,
-        "scanned_total": len(all_syms),
-        "candidates_checked": len(candidates),
+        "total_nse_stocks": total_stocks,
+        "scanned_count": scanned_count,
+        "in_price_range_count": in_price_range_count,
+        "candidates_count": len(candidates),
+        "matched_count": 0,
+        "queued_count": len(queue_list),
         "remaining_in_queue": queue_list,
-        "total_alerted_today": len(alerted_list),
+        "alerted_today_count": len(alerted_list),
     }
