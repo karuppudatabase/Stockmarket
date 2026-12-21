@@ -18,18 +18,18 @@ TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
-# Price & 5% - 7% Gain Thresholds
+# Price & 5% - 20% Gain Thresholds
 MIN_PRICE = 100.0
 MAX_PRICE = 1000.0
 MIN_ALERT_PCT = 5.0
-MAX_ALERT_PCT = 10.0
+MAX_ALERT_PCT = 20.0
 
 # Core Technical Thresholds
 MAX_HIGH_DIST_PCT = 1.0
 MAX_VWAP_STRETCH = 2.0
 MIN_BUY_VOL_PCT = 65
 MIN_RSI = 52.0
-MAX_RSI = 72.0
+MAX_RSI = 78.0
 MAX_52W_HIGH_DIST_PCT = 12.0
 MIN_SCORE_TO_ALERT = 7
 
