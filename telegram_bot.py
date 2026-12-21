@@ -33,6 +33,10 @@ MAX_RSI = 72.0
 MAX_52W_HIGH_DIST_PCT = 12.0
 MIN_SCORE_TO_ALERT = 7
 
+# Vercel Hobby 10s Timeout Protection
+CHUNK_SIZE = 350
+MAX_RUNTIME_SEC = 6.5
+
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
@@ -47,7 +51,7 @@ def _tg_api(method, payload=None):
     try:
         base_url = "https://" + "api." + "telegram.org" + "/bot"
         url = f"{base_url}{TG_BOT_TOKEN}/{method}"
-        res = requests.post(url, json=payload or {}, timeout=8)
+        res = requests.post(url, json=payload or {}, timeout=6)
         if res.status_code == 200:
             return res.json().get("result")
     except Exception as e:
@@ -55,21 +59,16 @@ def _tg_api(method, payload=None):
     return None
 
 
-def _get_scanner_queue_from_telegram():
-    """Reads today's ALERTED list and pending QUEUE list from the pinned Telegram message."""
+def _get_scanner_state_from_telegram():
+    """Reads today's ALERTED list, pending QUEUE, and scan CURSOR from the pinned Telegram message."""
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     alerted = []
     queue = []
+    cursor = 0
 
-    chat_info = None
-    for _ in range(2):
-        chat_info = _tg_api("getChat", {"chat_id": TG_CHAT_ID})
-        if chat_info is not None:
-            break
-        time.sleep(0.3)
-
+    chat_info = _tg_api("getChat", {"chat_id": TG_CHAT_ID})
     if chat_info is None:
-        return None, None, None
+        return None, None, 0, None
 
     pinned = chat_info.get("pinned_message") or {}
     pinned_text = pinned.get("text") or ""
@@ -77,6 +76,13 @@ def _get_scanner_queue_from_telegram():
 
     if f"ALERTED_{today_str}:" in pinned_text:
         body = pinned_text.split(f"ALERTED_{today_str}:", 1)[1]
+        if "CURSOR:" in body:
+            body, cursor_part = body.split("CURSOR:", 1)
+            try:
+                cursor = int(cursor_part.strip().split()[0])
+            except Exception:
+                cursor = 0
+
         if "QUEUE:" in body:
             alerted_part, queue_part = body.split("QUEUE:", 1)
         else:
@@ -92,18 +98,18 @@ def _get_scanner_queue_from_telegram():
             if clean and clean != "NONE" and clean not in alerted and clean not in queue:
                 queue.append(clean)
 
-    return alerted, queue, pinned_id
+    return alerted, queue, cursor, pinned_id
 
 
-def _sync_scanner_queue_to_telegram(alerted_list, queue_list, pinned_id=None):
-    """Saves both ALERTED stocks and remaining QUEUE stocks to the pinned Telegram message."""
+def _sync_scanner_state_to_telegram(alerted_list, queue_list, cursor, pinned_id=None):
+    """Saves ALERTED stocks, remaining QUEUE, and scan CURSOR to the pinned Telegram message."""
     today_str = datetime.now(IST).strftime("%Y-%m-%d")
     ordered_alerted = list(dict.fromkeys(alerted_list))
     ordered_queue = [s for s in dict.fromkeys(queue_list) if s not in ordered_alerted]
 
     alerted_str = ", ".join(ordered_alerted) if ordered_alerted else "None"
     queue_str = ", ".join(ordered_queue) if ordered_queue else "None"
-    tracker_text = f"📋 ALERTED_{today_str}: {alerted_str}\nQUEUE: {queue_str}"
+    tracker_text = f"📋 ALERTED_{today_str}: {alerted_str}\nQUEUE: {queue_str}\nCURSOR: {cursor}"
 
     if pinned_id:
         res = _tg_api(
@@ -194,7 +200,7 @@ def _fetch_latest_company_event(sym):
     nse_host = "https://www." + "nseindia.com" + "/get-quotes/equity?symbol="
     nse_url = f"{nse_host}{urllib.parse.quote(sym)}"
     try:
-        res = requests.get(url, headers=HEADERS, timeout=5)
+        res = requests.get(url, headers=HEADERS, timeout=4)
         if res.status_code == 200:
             root = ET.fromstring(res.text)
             for item in root.findall("./channel/item")[:4]:
@@ -456,6 +462,7 @@ def _build_single_stock_alert(sym, nifty_healthy, is_opening_window):
 
 
 def run_price_gain_scanner():
+    start_time = time.time()
     now_ist = datetime.now(IST)
     all_syms = get_all_nse_symbols()
     total_stocks = len(all_syms)
@@ -473,7 +480,7 @@ def run_price_gain_scanner():
             "alerted_today_count": 0,
         }
 
-    alerted_list, queue_list, pinned_id = _get_scanner_queue_from_telegram()
+    alerted_list, queue_list, cursor, pinned_id = _get_scanner_state_from_telegram()
     if alerted_list is None:
         return {
             "status": "error",
@@ -487,18 +494,21 @@ def run_price_gain_scanner():
             "alerted_today_count": 0,
         }
 
+    if cursor < 0 or cursor >= total_stocks:
+        cursor = 0
+
     is_opening_window = dt_time(9, 15) <= now_ist.time() < dt_time(9, 30)
     nifty_healthy, nifty_banner = _get_nifty_regime()
 
     # STEP 1: Pop & send 1 stock at a time if QUEUE already has waiting stocks
-    while queue_list:
+    while queue_list and (time.time() - start_time) < MAX_RUNTIME_SEC:
         next_sym = queue_list.pop(0)
         if next_sym in alerted_list:
             continue
 
         item = _build_single_stock_alert(next_sym, nifty_healthy, is_opening_window)
         alerted_list.append(next_sym)
-        _sync_scanner_queue_to_telegram(alerted_list, queue_list, pinned_id=pinned_id)
+        _sync_scanner_state_to_telegram(alerted_list, queue_list, cursor, pinned_id=pinned_id)
 
         if item:
             msg = (
@@ -521,47 +531,65 @@ def run_price_gain_scanner():
                 "queued_count": len(queue_list),
                 "remaining_in_queue": queue_list,
                 "alerted_today_count": len(alerted_list),
+                "next_cursor": cursor,
             }
 
-    # STEP 2: Scan ALL NSE stocks at once using fast 1d pre-filter
+    # STEP 2: Fast timeout-safe batch scan using CURSOR so Vercel never aborts at 10s
     already_alerted = set(alerted_list)
-    tickers = [f"{s}.NS" for s in all_syms]
-
-    df_daily = yf.download(tickers, period="2d", interval="1d", group_by="ticker", threads=True, progress=False)
-
+    scan_start_idx = cursor
     scanned_count = 0
     in_price_range_count = 0
     candidates = []
 
-    for sym in all_syms:
-        if sym in already_alerted:
-            continue
-        ticker = f"{sym}.NS"
+    while cursor < total_stocks and (time.time() - start_time) < (MAX_RUNTIME_SEC - 2.0):
+        chunk_end = min(cursor + CHUNK_SIZE, total_stocks)
+        chunk_syms = all_syms[cursor:chunk_end]
+        tickers = [f"{s}.NS" for s in chunk_syms]
+
         try:
-            sub = df_daily[ticker] if len(all_syms) > 1 else df_daily
-            closes = sub["Close"].dropna()
-            if len(closes) < 2:
-                continue
-
-            scanned_count += 1
-            prev = float(closes.iloc[-2])
-            price = round(float(closes.iloc[-1]), 2)
-            if not (MIN_PRICE <= price <= MAX_PRICE):
-                continue
-
-            in_price_range_count += 1
-            pct = round(((price - prev) / prev) * 100, 2) if prev else 0.0
-            if MIN_ALERT_PCT <= pct <= MAX_ALERT_PCT:
-                candidates.append((pct, sym))
+            df_daily = yf.download(
+                tickers,
+                period="2d",
+                interval="1d",
+                group_by="ticker",
+                threads=True,
+                progress=False,
+            )
         except Exception:
+            cursor = chunk_end
             continue
+
+        for sym in chunk_syms:
+            cursor += 1
+            if sym in already_alerted:
+                continue
+            ticker = f"{sym}.NS"
+            try:
+                sub = df_daily[ticker] if len(chunk_syms) > 1 else df_daily
+                closes = sub["Close"].dropna()
+                if len(closes) < 2:
+                    continue
+
+                scanned_count += 1
+                prev = float(closes.iloc[-2])
+                price = round(float(closes.iloc[-1]), 2)
+                if not (MIN_PRICE <= price <= MAX_PRICE):
+                    continue
+
+                in_price_range_count += 1
+                pct = round(((price - prev) / prev) * 100, 2) if prev else 0.0
+                if MIN_ALERT_PCT <= pct <= MAX_ALERT_PCT:
+                    candidates.append((pct, sym))
+            except Exception:
+                continue
+
+    next_cursor = 0 if cursor >= total_stocks else cursor
 
     candidates.sort(reverse=True)
     matched_items = []
-    scan_start = time.time()
 
     for pct, sym in candidates:
-        if time.time() - scan_start > 6.5:
+        if (time.time() - start_time) > MAX_RUNTIME_SEC:
             break
         item = _build_single_stock_alert(sym, nifty_healthy, is_opening_window)
         if item:
@@ -574,7 +602,7 @@ def run_price_gain_scanner():
 
         alerted_list.append(first_hit["symbol"])
         queue_list.extend(remaining_syms)
-        _sync_scanner_queue_to_telegram(alerted_list, queue_list, pinned_id=pinned_id)
+        _sync_scanner_state_to_telegram(alerted_list, queue_list, next_cursor, pinned_id=pinned_id)
 
         msg = (
             f"🎯 <b>All-NSE Live Alert (#{len(alerted_list)} Today | Remaining in Queue: {len(queue_list)})</b>\n"
@@ -585,9 +613,11 @@ def run_price_gain_scanner():
 
         return {
             "status": "ok",
-            "mode": "full_nse_scan_and_queue",
+            "mode": "batch_scan_and_queue",
             "time_ist": now_ist.strftime("%H:%M:%S"),
             "nifty": nifty_banner,
+            "scan_range": f"{scan_start_idx}->{cursor} of {total_stocks}",
+            "next_cursor": next_cursor,
             "total_nse_stocks": total_stocks,
             "scanned_count": scanned_count,
             "in_price_range_count": in_price_range_count,
@@ -599,11 +629,15 @@ def run_price_gain_scanner():
             "alerted_today_count": len(alerted_list),
         }
 
+    _sync_scanner_state_to_telegram(alerted_list, queue_list, next_cursor, pinned_id=pinned_id)
+
     return {
         "status": "ok",
-        "mode": "full_nse_scan_empty",
+        "mode": "batch_scan_empty",
         "time_ist": now_ist.strftime("%H:%M:%S"),
         "nifty": nifty_banner,
+        "scan_range": f"{scan_start_idx}->{cursor} of {total_stocks}",
+        "next_cursor": next_cursor,
         "total_nse_stocks": total_stocks,
         "scanned_count": scanned_count,
         "in_price_range_count": in_price_range_count,
