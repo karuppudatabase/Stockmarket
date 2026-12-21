@@ -20,17 +20,13 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 MIN_PRICE = 100.0
 MAX_PRICE = 1000.0
-MIN_ALERT_PCT = -10
-MAX_ALERT_PCT = -5
-MAX_HIGH_DIST_PCT = 1.0
+MIN_ALERT_PCT = -10.0
+MAX_ALERT_PCT = -5.0
 MAX_VWAP_STRETCH = 2.0
 MIN_BUY_VOL_PCT = 55
-MIN_RSI = 52.0
-MAX_RSI = 72.0
-MAX_52W_HIGH_DIST_PCT = 12.0
 MIN_SCORE_TO_ALERT = 7
 
-BATCH_SIZE = 400
+BATCH_SIZE = 500
 _LAST_RUN_SLOT = None
 
 HEADERS = {
@@ -278,22 +274,45 @@ def _analyze_chart_10_points(
     checks = []
     latest_day = sub[sub.index.date == dates[-1]]
 
-    # 1. Near Today's High (within 1.0%)
+    # 1. Low-to-High Recovery Check (Bounced >= 1.5% off Day Low & upper half of range)
     diff_rs = round(price - day_high, 2)
     diff_pct = round(((price - day_high) / day_high) * 100, 2) if day_high else 0.0
-    if abs(diff_pct) <= MAX_HIGH_DIST_PCT:
-        score += 1
-        checks.append(f"    ✅ Near Day High ({diff_pct}%)")
-    else:
-        checks.append(f"    ⚠️ Faded {abs(diff_pct)}% from High")
+    bounce_from_low_pct = (
+        round(((price - day_low) / day_low) * 100, 2) if day_low > 0 else 0.0
+    )
 
     day_range = day_high - day_low
-    pos_in_range = ((price - day_low) / day_range * 100) if day_range > 0 else 100.0
+    pos_in_range = ((price - day_low) / day_range * 100) if day_range > 0 else 0.0
     high_hint = "🟢 HIGH" if pos_in_range >= 75 else "🟢"
     low_hint = "🔴 LOW" if pos_in_range <= 25 else "🔴"
 
-    # 2. Intraday VWAP Support & Stretch Cap (0% to +2.0%)
-    # 2. Intraday VWAP Support & Stretch Cap (0% to +2.0%)
+    if bounce_from_low_pct >= 1.5 and pos_in_range >= 45:
+        score += 1
+        checks.append(
+            f"    ✅ Low-to-High Bounce (+{bounce_from_low_pct}% from Low | {int(pos_in_range)}% Range)"
+    # 1. Low-to-High Recovery Check (Bounced >= 1.5% off Day Low & upper half of range)
+    diff_rs = round(price - day_high, 2)
+    diff_pct = round(((price - day_high) / day_high) * 100, 2) if day_high else 0.0
+    bounce_from_low_pct = (
+        round(((price - day_low) / day_low) * 100, 2) if day_low > 0 else 0.0
+    )
+
+    day_range = day_high - day_low
+    pos_in_range = ((price - day_low) / day_range * 100) if day_range > 0 else 0.0
+    high_hint = "🟢 HIGH" if pos_in_range >= 75 else "🟢"
+    low_hint = "🔴 LOW" if pos_in_range <= 25 else "🔴"
+
+    if bounce_from_low_pct >= 1.5 and pos_in_range >= 45:
+        score += 1
+        checks.append(
+            f"    ✅ Low-to-High Bounce (+{bounce_from_low_pct}% from Low | {int(pos_in_range)}% Range)"
+        )
+    else:
+        checks.append(
+            f"    ⚠️ Weak Bounce (+{bounce_from_low_pct}% from Low | {int(pos_in_range)}% Range)"
+        )
+
+    # 2. Intraday VWAP Reclaim (-1.0% to +2.0% around VWAP)
     typical = (latest_day["High"] + latest_day["Low"] + latest_day["Close"]) / 3.0
     tot_vol = float(latest_day["Volume"].sum())
     vwap = (
@@ -303,13 +322,11 @@ def _analyze_chart_10_points(
     )
     vwap_stretch = round(((price - vwap) / vwap) * 100, 2) if vwap > 0 else 0.0
 
-    if 0 <= vwap_stretch <= MAX_VWAP_STRETCH:
+    if -1.0 <= vwap_stretch <= MAX_VWAP_STRETCH:
         score += 1
-        checks.append(f"    ✅ Healthy VWAP Support (₹{vwap} | +{vwap_stretch}%)")
-    elif vwap_stretch > MAX_VWAP_STRETCH:
-        checks.append(f"    ⚠️ Over-stretched +{vwap_stretch}% above VWAP (₹{vwap})")
+        checks.append(f"    ✅ VWAP Reclaim/Support (₹{vwap} | {vwap_stretch:+.2f}%)")
     else:
-        checks.append(f"    ⚠️ Below VWAP (₹{vwap})")
+        checks.append(f"    ⚠️ Below VWAP Resistance (₹{vwap} | {vwap_stretch:+.2f}%)")
 
     # 3. Buy vs. Sell Volume & Minimum ₹1 Cr Turnover
     green_candles = latest_day[latest_day["Close"] >= latest_day["Open"]]
@@ -329,60 +346,61 @@ def _analyze_chart_10_points(
     buy_pct = int(round((green_vol / combined_vol) * 100)) if combined_vol > 0 else 50
     sell_pct = 100 - buy_pct
 
-    if buy_pct < MIN_BUY_VOL_PCT:
+    if buy_pct < 50:
         return None
 
     buy_hint = "🟢 HIGH" if buy_pct >= sell_pct else "🔴 LOW"
     sell_hint = "🟢 HIGH" if sell_pct > buy_pct else "🔴 LOW"
 
-    if buy_pct >= 65 and total_turnover_cr >= 1.0:
+    if buy_pct >= MIN_BUY_VOL_PCT and total_turnover_cr >= 1.0:
         score += 1
-        checks.append(f"    ✅ Strong Buy Vol ({buy_pct}% Buy | ₹{buy_val_cr} Cr)")
+        checks.append(f"    ✅ Dip Buying Vol ({buy_pct}% Buy | ₹{buy_val_cr} Cr)")
     else:
         checks.append(
             f"    ⚠️ Vol/Liquidity ({buy_pct}% Buy | Total ₹{total_turnover_cr} Cr)"
         )
 
-    # 4. Volume Breakout + Opening Noise Guard
+    # 4. Volume Spike on Reversal
     prev_vols = [
         float(sub[sub.index.date == d]["Volume"].sum()) for d in dates[:-1]
     ]
     avg_prev_vol = (sum(prev_vols) / len(prev_vols)) if prev_vols else 0
     rvol = round(tot_vol / avg_prev_vol, 1) if avg_prev_vol > 0 else 1.0
-    req_rvol = 2.5 if is_opening_window else 1.5
+    req_rvol = 2.0 if is_opening_window else 1.3
 
     if rvol >= req_rvol:
         score += 1
-        checks.append(f"    ✅ Volume Breakout ({rvol}x Avg | Min {req_rvol}x)")
+        checks.append(f"    ✅ Reversal Volume ({rvol}x Avg | Min {req_rvol}x)")
     else:
-        checks.append(f"    ⚠️ Low/Opening Vol ({rvol}x Avg | Need {req_rvol}x)")
+        checks.append(f"    ⚠️ Low Reversal Vol ({rvol}x Avg | Need {req_rvol}x)")
 
     tkr = yf.Ticker(f"{sym}.NS")
     hist = tkr.history(period="1y", interval="1d")
     closes = hist["Close"].dropna() if not hist.empty else None
 
-    # 5. 50 & 200 DMA Alignment
+    # 5. Long-Term Trend Support (Above 200 DMA)
     if closes is not None and len(closes) >= 50:
-        dma50 = float(closes.tail(50).mean())
-        dma200 = float(closes.tail(200).mean()) if len(closes) >= 200 else dma50
-        if price > dma50 and price > dma200:
+        dma200 = (
+            float(closes.tail(200).mean())
+            if len(closes) >= 200
+            else float(closes.tail(50).mean())
+        )
+        if price > dma200:
             score += 1
-            checks.append("    ✅ Above 50 & 200 DMA")
+            checks.append("    ✅ Holding Above 200 DMA Support")
         else:
-            checks.append("    ⚠️ Below 50/200 DMA")
+            checks.append("    ⚠️ Below 200 DMA")
     else:
         checks.append("    ⚠️ DMA Data Limited")
 
-    # 6. 14-Day Wilder RSI Momentum
+    # 6. 14-Day Wilder RSI Oversold-to-Bounce Zone (25–55)
     if closes is not None and len(closes) >= 15:
         rsi = _calc_wilder_rsi(closes, 14)
-        if MIN_RSI <= rsi <= MAX_RSI:
+        if 25.0 <= rsi <= 55.0:
             score += 1
-            checks.append(f"    ✅ Healthy RSI ({rsi})")
-        elif rsi > MAX_RSI:
-            return None
+            checks.append(f"    ✅ Oversold Bounce RSI ({rsi})")
         else:
-            checks.append(f"    ⚠️ Weak RSI ({rsi})")
+            checks.append(f"    ⚠️ RSI Outside Bounce Zone ({rsi})")
     else:
         checks.append("    ⚠️ RSI Unavailable")
 
@@ -398,35 +416,21 @@ def _analyze_chart_10_points(
     else:
         checks.append(f"    ⚠️ Small MCap (₹{mcap_cr:,.1f} Cr)")
 
-    # 8. 52-Week High Proximity
-    if not hist.empty and "High" in hist:
-        high_52w = float(hist["High"].max())
-        dist_52w = (
-            round(((high_52w - price) / high_52w) * 100, 1)
-            if high_52w > 0
-            else 99.0
-        )
-        if dist_52w <= MAX_52W_HIGH_DIST_PCT:
-            score += 1
-            checks.append(f"    ✅ Near 52W High (₹{high_52w:,.1f} | -{dist_52w}%)")
-        else:
-            checks.append(f"    ⚠️ Below 52W High (-{dist_52w}% resistance)")
-    else:
-        checks.append("    ⚠️ 52W High Unavailable")
-
-    # 9. Multi-Day Accumulation & Nifty 50 Regime
-    multi_day_ok = False
-    if not hist.empty and len(hist) >= 3:
-        prev_day_high = float(hist["High"].iloc[-2])
-        if price > prev_day_high:
-            multi_day_ok = True
-    if multi_day_ok and nifty_healthy:
+    # 8. Recent Closing Momentum (Last 3 candles rising)
+    if len(latest_day) >= 3 and float(latest_day["Close"].iloc[-1]) > float(
+        latest_day["Close"].iloc[-3]
+    ):
         score += 1
-        checks.append("    ✅ Prev-Day High Breakout + Healthy Nifty")
-    elif multi_day_ok:
-        checks.append("    ⚠️ Prev-Day High Breakout (Nifty Weak)")
+        checks.append("    ✅ Rising Intraday Candles")
     else:
-        checks.append("    ⚠️ Inside Prior Day Range")
+        checks.append("    ⚠️ Flat/Falling Last 3 Candles")
+
+    # 9. Nifty 50 Regime Stability
+    if nifty_healthy:
+        score += 1
+        checks.append("    ✅ Healthy Nifty 50 Backdrop")
+    else:
+        checks.append("    ⚠️ Nifty 50 Weak")
 
     # 10. Real Corporate Event / News Catalyst
     has_real_news, event_str = _fetch_latest_company_event(sym)
@@ -440,21 +444,21 @@ def _analyze_chart_10_points(
         return None
 
     listing_summary = _get_nse_listing_summary(tkr, price)
-    verdict = f"🟢 STRONG EARLY BREAKOUT (Score: {score}/10)"
+    verdict = f"🟢 LOW-TO-HIGH REVERSAL (Score: {score}/10)"
     prev_close = float(sub[sub.index.date == dates[-2]]["Close"].iloc[-1])
     pct_today = (
         round(((price - prev_close) / prev_close) * 100, 2) if prev_close else 0.0
     )
 
-    sl_price = round(vwap * 0.995, 2)
+    sl_price = round(day_low * 0.995, 2)
     sl_risk_pct = round(((price - sl_price) / price) * 100, 2)
 
     block = (
-        f"• <b>{sym}</b> (+{pct_today}% today) | Current: ₹{price}\n"
+        f"• <b>{sym}</b> ({pct_today:+.2f}% today) | Current: ₹{price}\n"
         f"  {listing_summary}\n"
         f"  Chart Fit: {verdict}\n"
-        f"  {high_hint} Today High: ₹{day_high} | {low_hint} Today Low: ₹{day_low}\n"
-        f"  High to Current: ₹{diff_rs} ({diff_pct}%) | 🛡️ SL Ref: ₹{sl_price} (-{sl_risk_pct}%)\n"
+        f"  {high_hint} Today High: ₹{day_high} | {low_hint} Today Low: ₹{day_low} (+{bounce_from_low_pct}% off Low)\n"
+        f"  High to Current: ₹{diff_rs} ({diff_pct}%) | 🛡️ SL Ref (Day Low): ₹{sl_price} (-{sl_risk_pct}%)\n"
         f"  {buy_hint} Buy Vol: {int(green_vol):,} ({buy_pct}%) | Val: ₹{buy_val_cr} Cr\n"
         f"  {sell_hint} Sell Vol: {int(red_vol):,} ({sell_pct}%) | Val: ₹{sell_val_cr} Cr\n"
         "  Chart Analysis:\n"
@@ -470,7 +474,7 @@ def run_price_gain_scanner():
     now_ist = datetime.now(IST)
     current_slot = now_ist.strftime("%Y-%m-%d %H:%M")
 
-    # Rule 3: Prevent duplicate execution if triggered twice in the same 1-minute slot
+    # Prevent duplicate execution within the same 1-minute slot
     if _LAST_RUN_SLOT == current_slot:
         return {
             "status": "skipped",
@@ -478,7 +482,7 @@ def run_price_gain_scanner():
         }
     _LAST_RUN_SLOT = current_slot
 
-    # Rule 1: 400 stocks per batch, advancing every 1 minute
+    # 500 stocks per batch -> 5 batches total -> full NSE market scanned every 5 minutes
     all_syms = get_all_nse_symbols()
     total_batches = (len(all_syms) + BATCH_SIZE - 1) // BATCH_SIZE
     current_batch = now_ist.minute % total_batches
@@ -486,7 +490,6 @@ def run_price_gain_scanner():
     start = current_batch * BATCH_SIZE
     symbols = all_syms[start : start + BATCH_SIZE]
 
-    # Rule 4: Load already-hit stocks from Telegram pinned log
     alerted_list, pinned_id = _get_alerted_from_telegram()
     if alerted_list is None:
         return {
@@ -511,8 +514,12 @@ def run_price_gain_scanner():
         progress=False,
     )
 
-    # Rule 2: Check all 400 stocks in batch and collect ALL qualifying stocks (1 to n)
+    scan_start = time.time()
     for sym in symbols:
+        # Stop safely at 7.5s so Vercel never hits its 10s serverless timeout
+        if time.time() - scan_start > 7.5:
+            break
+
         if sym in already_alerted:
             continue
 
@@ -557,8 +564,8 @@ def run_price_gain_scanner():
                 )
                 if res:
                     score, block = res
-                    # Re-check pinned message right before locking to prevent duplicates
                     fresh_list, fresh_pinned_id = _get_alerted_from_telegram()
+                    if fresh_list is not None:
                     if fresh_list is not None:
                         pinned_id = fresh_pinned_id or pinned_id
                         if sym in fresh_list:
@@ -580,7 +587,6 @@ def run_price_gain_scanner():
         except Exception:
             continue
 
-    # Burst send ALL matching stocks found in this 400-stock batch
     if alert_blocks:
         alert_blocks.sort(key=lambda x: (x[0], x[1]), reverse=True)
         triggered.sort(key=lambda x: (x["score"], x["pct"]), reverse=True)
