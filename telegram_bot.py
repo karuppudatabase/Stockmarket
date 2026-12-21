@@ -302,7 +302,7 @@ def _analyze_chart_10_points(
     high_hint = "🟢 HIGH" if pos_in_range >= 75 else "🟢"
     low_hint = "🔴 LOW" if pos_in_range <= 25 else "🔴"
 
-    if bounce_from_low_pct >= 1.5 and pos_in_range >= 45:
+        if bounce_from_low_pct >= 1.5 and pos_in_range >= 45:
         score += 1
         checks.append(
             f"    ✅ Low-to-High Bounce (+{bounce_from_low_pct}% from Low | {int(pos_in_range)}% Range)"
@@ -311,6 +311,7 @@ def _analyze_chart_10_points(
         checks.append(
             f"    ⚠️ Weak Bounce (+{bounce_from_low_pct}% from Low | {int(pos_in_range)}% Range)"
         )
+        
 
     # 2. Intraday VWAP Reclaim (-1.0% to +2.0% around VWAP)
     typical = (latest_day["High"] + latest_day["Low"] + latest_day["Close"]) / 3.0
